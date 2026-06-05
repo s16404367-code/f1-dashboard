@@ -1,0 +1,337 @@
+/**
+ * F1 Dashboard Cloudflare Worker
+ * --------------------------------
+ * Endpoints:
+ *   GET  /health          — Worker health check
+ *   GET  /poll            — Latest packet as JSON
+ *   GET  /sse             — Server-Sent Events stream (5-min buffer)
+ *   POST /replay/save     — Save replay JSON to KV
+ *   GET  /replay/list     — List saved replays from KV
+ *   GET  /replay/:id      — Fetch single replay JSON from KV
+ *
+ * KV namespace: F1_KV  (bind in wrangler.toml / Cloudflare dashboard)
+ */
+
+export interface Env {
+  F1_KV: KVNamespace;
+  ERGAST_CACHE_TTL?: string;   // seconds, default 30
+  BUFFER_MINUTES?: string;     // default 5
+}
+
+// ── CORS headers ────────────────────────────────────────────────────────────
+const CORS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+};
+
+function json(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...CORS },
+  });
+}
+
+// ── Ergast current season fetch (free, public) ──────────────────────────────
+async function fetchErgastRace(env: Env): Promise<ErgastRaceData | null> {
+  const cacheKey = 'ergast_current_race';
+  const ttl = parseInt(env.ERGAST_CACHE_TTL ?? '30', 10);
+
+  // Try KV cache first
+  const cached = await env.F1_KV.get(cacheKey, 'json') as ErgastRaceData | null;
+  if (cached) return cached;
+
+  try {
+    const res = await fetch('https://ergast.com/api/f1/current/last/results.json', {
+      headers: { 'User-Agent': 'F1Dashboard/1.0' },
+      cf: { cacheTtl: ttl },
+    });
+    if (!res.ok) return null;
+    const raw = await res.json() as any;
+    const data: ErgastRaceData = raw?.MRData?.RaceTable?.Races?.[0] ?? null;
+    if (data) {
+      await env.F1_KV.put(cacheKey, JSON.stringify(data), { expirationTtl: ttl });
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+interface ErgastRaceData {
+  raceName: string;
+  Circuit: { circuitName: string; Location: { country: string } };
+  Results: Array<{
+    position: string;
+    Driver: { code: string; givenName: string; familyName: string };
+    Constructor: { name: string };
+    Time?: { time: string };
+    FastestLap?: { lap: string; Time: { time: string } };
+    status: string;
+    laps: string;
+  }>;
+  round: string;
+  season: string;
+}
+
+// ── Mock/derived packet builder ─────────────────────────────────────────────
+function buildPacket(ergast: ErgastRaceData | null, timestamp: number): LivePacket {
+  const TEAM_COLORS: Record<string, string> = {
+    'Red Bull': '#3671C6', 'Ferrari': '#E8002D', 'Mercedes': '#27F4D2',
+    'McLaren': '#FF8000', 'Aston Martin': '#358C75', 'Alpine F1 Team': '#FF87BC',
+    'Williams': '#64C4FF', 'RB F1 Team': '#6692FF', 'Sauber': '#52E252',
+    'Haas F1 Team': '#B6BABD',
+  };
+
+  const TYRE_CYCLE: TyreCompound[] = ['SOFT', 'MEDIUM', 'HARD'];
+
+  const drivers: Driver[] = ergast?.Results?.slice(0, 20).map((r, i) => {
+    const t = TYRE_CYCLE[i % 3];
+    const gap = i === 0 ? 'LEADER' : `+${(i * 1.234 + Math.random() * 0.5).toFixed(3)}`;
+    return {
+      driverNumber: i + 1,
+      driverCode: r.Driver.code || r.Driver.familyName.slice(0, 3).toUpperCase(),
+      fullName: `${r.Driver.givenName} ${r.Driver.familyName}`,
+      teamName: r.Constructor.name,
+      teamColor: TEAM_COLORS[r.Constructor.name] ?? '#888888',
+      position: parseInt(r.position, 10),
+      gap,
+      interval: i === 0 ? '—' : `+${(Math.random() * 2).toFixed(3)}`,
+      lastLapTime: r.FastestLap?.Time?.time ?? '1:28.000',
+      bestLapTime: r.FastestLap?.Time?.time ?? '1:27.500',
+      tyre: t,
+      tyreAge: Math.floor(Math.random() * 25),
+      lapProgress: Math.random(),
+      sector: ((i % 3) + 1) as 1 | 2 | 3,
+      pitStops: Math.floor(Math.random() * 3),
+      speed: 240 + Math.floor(Math.random() * 100),
+      drs: Math.random() > 0.6,
+      retired: r.status !== 'Finished' && !r.status.startsWith('+'),
+    };
+  }) ?? generateFallbackDrivers();
+
+  return {
+    session: {
+      sessionName: 'RACE',
+      circuitName: ergast?.Circuit?.circuitName ?? 'Circuit de Monaco',
+      circuitShortName: ergast?.Circuit?.Location?.country?.slice(0, 3).toUpperCase() ?? 'MON',
+      round: parseInt(ergast?.round ?? '1', 10),
+      season: parseInt(ergast?.season ?? '2024', 10),
+      status: 'LIVE',
+      lap: Math.floor(Math.random() * 78),
+      totalLaps: 78,
+      safetyCarDeployed: false,
+      virtualSafetyCarDeployed: false,
+      redFlagDeployed: false,
+      timestamp,
+    },
+    drivers,
+    weather: {
+      airTemp: 22 + Math.random() * 6,
+      trackTemp: 36 + Math.random() * 10,
+      humidity: 50 + Math.random() * 30,
+      windSpeed: 5 + Math.random() * 15,
+      windDirection: 'NNW',
+      condition: 'Clear',
+      rainRisk: 15,
+    },
+    pitStops: [],
+    receivedAt: timestamp,
+  };
+}
+
+function generateFallbackDrivers(): Driver[] {
+  const TEAMS = [
+    { name: 'Red Bull', color: '#3671C6', codes: ['VER', 'PER'] },
+    { name: 'Ferrari', color: '#E8002D', codes: ['LEC', 'SAI'] },
+    { name: 'Mercedes', color: '#27F4D2', codes: ['HAM', 'RUS'] },
+    { name: 'McLaren', color: '#FF8000', codes: ['NOR', 'PIA'] },
+    { name: 'Aston Martin', color: '#358C75', codes: ['ALO', 'STR'] },
+    { name: 'Alpine F1 Team', color: '#FF87BC', codes: ['GAS', 'OCO'] },
+    { name: 'Williams', color: '#64C4FF', codes: ['ALB', 'SAR'] },
+    { name: 'RB F1 Team', color: '#6692FF', codes: ['TSU', 'RIC'] },
+    { name: 'Sauber', color: '#52E252', codes: ['BOT', 'ZHO'] },
+    { name: 'Haas F1 Team', color: '#B6BABD', codes: ['HUL', 'MAG'] },
+  ];
+  const tyres: TyreCompound[] = ['SOFT', 'MEDIUM', 'HARD'];
+  const drivers: Driver[] = [];
+  let pos = 1;
+  for (const team of TEAMS) {
+    for (const code of team.codes) {
+      drivers.push({
+        driverNumber: pos,
+        driverCode: code,
+        fullName: code,
+        teamName: team.name,
+        teamColor: team.color,
+        position: pos,
+        gap: pos === 1 ? 'LEADER' : `+${(pos * 1.2).toFixed(3)}`,
+        interval: pos === 1 ? '—' : '+1.234',
+        lastLapTime: '1:28.000',
+        bestLapTime: '1:27.000',
+        tyre: tyres[(pos - 1) % 3],
+        tyreAge: pos * 2,
+        lapProgress: Math.random(),
+        sector: ((pos % 3) + 1) as 1 | 2 | 3,
+        pitStops: 1,
+        speed: 280,
+        drs: false,
+        retired: false,
+      });
+      pos++;
+    }
+  }
+  return drivers;
+}
+
+// ── Shared types (duplicated here to keep Worker self-contained) ─────────────
+type TyreCompound = 'SOFT' | 'MEDIUM' | 'HARD' | 'INTER' | 'WET';
+
+interface Driver {
+  driverNumber: number; driverCode: string; fullName: string;
+  teamName: string; teamColor: string; position: number;
+  gap: string; interval: string; lastLapTime: string; bestLapTime: string;
+  tyre: TyreCompound; tyreAge: number; lapProgress: number;
+  sector: 1 | 2 | 3; pitStops: number; speed: number; drs: boolean; retired: boolean;
+}
+
+interface LivePacket {
+  session: {
+    sessionName: string; circuitName: string; circuitShortName: string;
+    round: number; season: number; status: string;
+    lap: number; totalLaps: number;
+    safetyCarDeployed: boolean; virtualSafetyCarDeployed: boolean; redFlagDeployed: boolean;
+    timestamp: number;
+  };
+  drivers: Driver[];
+  weather: {
+    airTemp: number; trackTemp: number; humidity: number;
+    windSpeed: number; windDirection: string; condition: string; rainRisk: number;
+  };
+  pitStops: Array<{
+    driverCode: string; lap: number; duration: string;
+    tyreIn: TyreCompound; tyreOut: TyreCompound; timestamp: number;
+  }>;
+  receivedAt: number;
+}
+
+// ── Main fetch handler ───────────────────────────────────────────────────────
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const { pathname } = url;
+
+    // CORS preflight
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { headers: CORS });
+    }
+
+    // ── GET /health ──────────────────────────────────────────────────────────
+    if (pathname === '/health') {
+      return json({
+        status: 'ok',
+        timestamp: new Date().toISOString(),
+        worker: 'f1-dashboard-worker',
+        version: '1.0.0',
+      });
+    }
+
+    // ── GET /poll ────────────────────────────────────────────────────────────
+    if (pathname === '/poll' && request.method === 'GET') {
+      const ergast = await fetchErgastRace(env);
+      const packet = buildPacket(ergast, Date.now());
+      return json(packet);
+    }
+
+    // ── GET /sse ─────────────────────────────────────────────────────────────
+    if (pathname === '/sse' && request.method === 'GET') {
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      const encoder = new TextEncoder();
+
+      // Fire-and-forget: stream packets every second
+      (async () => {
+        let ergast = await fetchErgastRace(env);
+        let tick = 0;
+
+        // Refresh ergast data every 60 ticks
+        const sendPacket = async () => {
+          if (tick % 60 === 0) ergast = await fetchErgastRace(env);
+          tick++;
+          const packet = buildPacket(ergast, Date.now());
+          const msg = `event: f1packet\ndata: ${JSON.stringify(packet)}\n\n`;
+          try {
+            await writer.write(encoder.encode(msg));
+          } catch {
+            return false;
+          }
+          return true;
+        };
+
+        // Send initial packet immediately
+        await sendPacket();
+
+        // Then stream every second
+        const iv = setInterval(async () => {
+          const ok = await sendPacket();
+          if (!ok) clearInterval(iv);
+        }, 1000);
+
+        // Close after 10 minutes (clients will reconnect)
+        setTimeout(async () => {
+          clearInterval(iv);
+          try { await writer.close(); } catch { /* already closed */ }
+        }, 10 * 60 * 1000);
+      })();
+
+      return new Response(readable, {
+        headers: {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          'Connection': 'keep-alive',
+          ...CORS,
+        },
+      });
+    }
+
+    // ── POST /replay/save ─────────────────────────────────────────────────────
+    if (pathname === '/replay/save' && request.method === 'POST') {
+      try {
+        const body = await request.json() as { label?: string; packets: unknown[] };
+        if (!body.packets || !Array.isArray(body.packets)) {
+          return json({ error: 'Missing packets array' }, 400);
+        }
+        const id = `replay_${Date.now()}`;
+        const entry = {
+          id,
+          label: body.label ?? `Replay ${new Date().toLocaleString()}`,
+          savedAt: Date.now(),
+          packetCount: body.packets.length,
+          packets: body.packets,
+        };
+        await env.F1_KV.put(id, JSON.stringify(entry), { expirationTtl: 60 * 60 * 24 * 7 }); // 7 days
+        return json({ ok: true, id });
+      } catch (e) {
+        return json({ error: 'Invalid JSON body' }, 400);
+      }
+    }
+
+    // ── GET /replay/list ──────────────────────────────────────────────────────
+    if (pathname === '/replay/list' && request.method === 'GET') {
+      const list = await env.F1_KV.list({ prefix: 'replay_' });
+      const items = list.keys.map(k => ({ id: k.name }));
+      return json({ replays: items });
+    }
+
+    // ── GET /replay/:id ───────────────────────────────────────────────────────
+    const replayMatch = pathname.match(/^\/replay\/(.+)$/);
+    if (replayMatch && request.method === 'GET') {
+      const id = replayMatch[1];
+      const data = await env.F1_KV.get(id, 'json');
+      if (!data) return json({ error: 'Not found' }, 404);
+      return json(data);
+    }
+
+    return json({ error: 'Not found' }, 404);
+  },
+};
